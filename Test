@@ -1,0 +1,109 @@
+import csv, json, os
+from datetime import datetime
+
+def write_to_repo_files(items, outdir="data"):
+    os.makedirs(outdir, exist_ok=True)
+    today = datetime.now().strftime("%Y-%m-%d")
+    # JSON per dag
+    json_path = os.path.join(outdir, "daily", f"{today}.json")
+    os.makedirs(os.path.dirname(json_path), exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=2)
+
+    # Rolling CSV
+    csv_path = os.path.join(outdir, "latest.csv")
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["timestamp_utc","title","link","source","region","label","summary"])
+        now = datetime.utcnow().isoformat()
+        for it in items:
+            w.writerow([
+                now,
+                it.get("title",""),
+                it.get("link",""),
+                it.get("source",""),
+                it.get("region",""),
+                it.get("label",""),
+                (it.get("summary","") or "")[:1000],
+            ])
+    return json_path, csv_path
+In main() (na items = collect(...)) voeg toe:
+
+python
+Copy
+Edit
+json_path, csv_path = write_to_repo_files(items)
+(Als je ook Sheets wilt blijven vullen: laat write_to_sheets(items) gewoon staan.)
+
+GitHub Actions workflow (.github/workflows/cfo-signals.yml)
+Dit commit de bestanden en stuurt een Teams-bericht. Tijd: 07:30 Amsterdam (zomertijd = 05:30 UTC, wintertijd = 06:30 UTC). Kies één van de crons of wissel per seizoen.
+
+yaml
+Copy
+Edit
+name: CFO Signals → GitHub + Teams
+
+on:
+  schedule:
+    - cron: '30 5 * * *'   # ZOMER: 07:30 AMS = 05:30 UTC
+    # - cron: '30 6 * * *' # WINTER: 07:30 AMS = 06:30 UTC
+  workflow_dispatch: {}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write    # nodig om te kunnen committen
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install deps
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run scraper
+        env:
+          # Laat Sheets-variabelen weg als je alleen GitHub + Teams wilt
+          POLITENESS_DELAY_S: '0'
+          DB_PATH: ${{ github.workspace }}/state.sqlite
+        run: |
+          python app.py
+
+      - name: Commit JSON/CSV outputs
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/daily/*.json data/latest.csv || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(signals): update $(date -u +'%Y-%m-%d')"
+            git push
+          else
+            echo "No changes to commit."
+          fi
+
+      - name: Notify to Microsoft Teams
+        if: always()
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+        run: |
+          TODAY="$(date -u +'%Y-%m-%d')"
+          REPO_URL="https://github.com/${{ github.repository }}"
+          JSON_URL="$REPO_URL/blob/${{ github.ref_name }}/data/daily/${TODAY}.json"
+          CSV_URL="$REPO_URL/blob/${{ github.ref_name }}/data/latest.csv"
+
+          # Korte tekst (pas aan naar smaak)
+          TEXT="**CFO/Finance Signals** — ${TODAY}\n• JSON: ${JSON_URL}\n• CSV: ${CSV_URL}"
+
+          curl -X POST -H 'Content-Type: application/json' \
+            -d "$(jq -n --arg t "$TEXT" '{text: $t}')" \
+            "$TEAMS_WEBHOOK_URL"
